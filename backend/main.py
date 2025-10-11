@@ -196,6 +196,54 @@ def get_weather_scaling_factor(hourly_report):
 
     return sum(weights) / len(weights) if weights else 1.0
 
+
+
+
+def get_holiday_status(branch_name):
+    try:
+        # Extract city from branch name
+        city = branch_name.split("-")[0].strip()
+        sheet_name = f"{city} Holiday"
+
+        # Read holiday sheet
+        df_holiday = pd.read_excel(EXCEL_PATH, sheet_name=sheet_name)
+        df_holiday.columns = [str(c).strip().lower().replace(" ", "_") for c in df_holiday.columns]
+
+        if "date" not in df_holiday.columns:
+            raise ValueError(f"Missing 'Date' column in sheet: {sheet_name}")
+
+        df_holiday["date"] = pd.to_datetime(df_holiday["date"], errors="coerce", dayfirst=True)
+        df_holiday = df_holiday[df_holiday["date"].notna()]
+
+        today = pd.Timestamp(datetime.now().date())
+        tomorrow = today + pd.Timedelta(days=1)
+
+        today_is_holiday = today in df_holiday["date"].values
+        tomorrow_is_holiday = tomorrow in df_holiday["date"].values
+
+        long_week_ahead = False
+        if tomorrow_is_holiday:
+            weekday = tomorrow.day_name().lower()
+            if weekday in ["thursday", "friday", "monday", "tuesday"]:
+                long_week_ahead = True
+
+        return {
+            "today_is_holiday": today_is_holiday,
+            "tomorrow_is_holiday": tomorrow_is_holiday,
+            "long_week_ahead": long_week_ahead
+        }
+
+    except Exception as e:
+        print(f"⚠️ Holiday check failed for {branch_name}: {e}")
+        return {
+            "today_is_holiday": False,
+            "tomorrow_is_holiday": False,
+            "long_week_ahead": False
+        }
+
+
+import re
+
 def analyze_sales():
     output.delete(1.0, tk.END)
     output.insert(tk.END, "🔍 Starting sales analysis...\n\n")
@@ -237,105 +285,102 @@ def analyze_sales():
 
             city, lat, lon = location_map[pincode]
 
-            # 🌐 WeatherAPI
-
+            # 🌦️ WeatherAPI
             raw_today_wapi, raw_tomorrow_wapi, today_type_wapi, tomorrow_type_wapi, _, _ = get_weather_summary(lat, lon)
             hourly_wapi = get_hourly_weather(lat, lon)
-            scaling_wapi = get_weather_scaling_factor(hourly_wapi) if hourly_wapi else 1.0
-
-
 
             # 🌤️ Open-Meteo
             raw_today_meteo, raw_tomorrow_meteo, today_type_meteo, tomorrow_type_meteo, _, _ = get_weather_summary_open_meteo(lat, lon)
             hourly_meteo = get_hourly_weather_open_meteo(lat, lon)
-            scaling_meteo = get_weather_scaling_factor(hourly_meteo) if hourly_meteo else 1.0
 
-            if "unknown" not in raw_today_wapi.lower() and hourly_wapi:
-                source_used = "WeatherAPI"
-                raw_today = raw_today_wapi
-                raw_tomorrow = raw_tomorrow_wapi
-                today_type = today_type_wapi
-                tomorrow_type = tomorrow_type_wapi
-                hourly_report = hourly_wapi
-            elif "unknown" not in raw_today_meteo.lower() and hourly_meteo:
-                source_used = "Open-Meteo"
-                raw_today = raw_today_meteo
-                raw_tomorrow = raw_tomorrow_meteo
-                today_type = today_type_meteo
-                tomorrow_type = tomorrow_type_meteo
-                hourly_report = hourly_meteo
-            else:
+            # 🚫 Skip if both sources failed
+            if ("unknown" in raw_today_wapi.lower() and "unknown" in raw_today_meteo.lower()) or (not hourly_wapi and not hourly_meteo):
                 output.insert(tk.END, f"\n⚠️ Unable to get weather details for {branch}. Skipping sales estimation.\n")
-                output.insert(tk.END, f"\n⚠️ ------------------------------------------------------------\n")
                 continue
 
+            # 🏖️ Holiday logic
+            holiday_info = get_holiday_status(branch)
 
             output.insert(tk.END, f"📍 Branch: {branch}\n")
-            output.insert(tk.END, f"🌐 WeatherAPI:\n")
-            output.insert(tk.END, f"  Today: {raw_today_wapi} → {today_type_wapi}\n")
-            output.insert(tk.END, f"  Tomorrow: {raw_tomorrow_wapi} → {tomorrow_type_wapi}\n")
-            output.insert(tk.END, f"🌤️ Open-Meteo:\n")
-            output.insert(tk.END, f"  Today: {raw_today_meteo} → {today_type_meteo}\n")
-            output.insert(tk.END, f"  Tomorrow: {raw_tomorrow_meteo} → {tomorrow_type_meteo}\n")
 
-            output.insert(tk.END, f"\n📅 Matching historical sales for:\n")
-            output.insert(tk.END, f"  Today → {today_name.title()}, {today_type_wapi} / {today_type_meteo}\n")
-            output.insert(tk.END, f"  Tomorrow → {tomorrow_name.title()}, {tomorrow_type_wapi} / {tomorrow_type_meteo}\n")
+            # 🔁 Loop through both sources
+            for source_name, raw_today, raw_tomorrow, today_type, tomorrow_type, hourly_report in [
+                ("WeatherAPI", raw_today_wapi, raw_tomorrow_wapi, today_type_wapi, tomorrow_type_wapi, hourly_wapi),
+                ("Open-Meteo", raw_today_meteo, raw_tomorrow_meteo, today_type_meteo, tomorrow_type_meteo, hourly_meteo)
+            ]:
+                if "unknown" in raw_today.lower() or not hourly_report:
+                    output.insert(tk.END, f"\n⚠️ {source_name} data unavailable for {branch}. Skipping this source.\n")
+                    continue
 
-            # Filter historical data
-            today_df = df[(df["branch"] == branch) & (df["day"] == today_name) & (df["nature_of_the_day"] == today_type_wapi.lower())]
-            tomorrow_df = df[(df["branch"] == branch) & (df["day"] == tomorrow_name) & (df["nature_of_the_day"] == tomorrow_type_wapi.lower())]
+                # 🎯 Build tags
+                today_tags = [today_type.lower(), today_name]
+                tomorrow_tags = [tomorrow_type.lower(), tomorrow_name]
+                if holiday_info["today_is_holiday"]:
+                    today_tags.append("holiday")
+                if holiday_info["tomorrow_is_holiday"]:
+                    tomorrow_tags.append("holiday")
+                if holiday_info["long_week_ahead"]:
+                    today_tags.append("long weekend ahead")
+                    tomorrow_tags.append("long weekend ahead")
 
-            if today_df.empty:
-                today_df = df[(df["branch"] == branch) & (df["day"] == today_name)]
-            if tomorrow_df.empty:
-                tomorrow_df = df[(df["branch"] == branch) & (df["day"] == tomorrow_name)]
+                output.insert(tk.END, f"\n🌦️ Source: {source_name}\n")
+                output.insert(tk.END, f"  Today: {raw_today} → {today_type}\n")
+                output.insert(tk.END, f"  Tomorrow: {raw_tomorrow} → {tomorrow_type}\n")
+                output.insert(tk.END, f"  Tags Today: {', '.join(today_tags)}\n")
+                output.insert(tk.END, f"  Tags Tomorrow: {', '.join(tomorrow_tags)}\n")
 
-            base_today = {col: int(today_df[col].mean()) if not today_df.empty else 0 for col in product_columns}
-            base_tomorrow = {col: int(tomorrow_df[col].mean()) if not tomorrow_df.empty else 0 for col in product_columns}
+                # 🔍 Flexible tag matching
+                today_pattern = "|".join([re.escape(tag) for tag in today_tags])
+                tomorrow_pattern = "|".join([re.escape(tag) for tag in tomorrow_tags])
 
-            # 🕒 Hourly Weather Printout
-            output.insert(tk.END, f"\n🕒 Hourly Weather (WeatherAPI) for {branch}:\n")
-            for hour, temp, _, desc in hourly_wapi:
-                output.insert(tk.END, f"  {hour} → {desc}, {temp}°C\n")
+                today_df = df[
+                    (df["branch"] == branch) &
+                    (df["day"] == today_name) &
+                    (df["nature_of_the_day"].str.contains(today_pattern, na=False))
+                ]
+                tomorrow_df = df[
+                    (df["branch"] == branch) &
+                    (df["day"] == tomorrow_name) &
+                    (df["nature_of_the_day"].str.contains(tomorrow_pattern, na=False))
+                ]
 
-            output.insert(tk.END, f"\n🕒 Hourly Weather (Open-Meteo) for {branch}:\n")
-            seen_hours = set()
-            for hour, temp, _, desc in hourly_meteo:
-                if hour not in seen_hours:
-                    output.insert(tk.END, f"  {hour} → {desc}, {temp}°C\n")
-                    seen_hours.add(hour)
+                if today_df.empty:
+                    today_df = df[(df["branch"] == branch) & (df["day"] == today_name)]
+                if tomorrow_df.empty:
+                    tomorrow_df = df[(df["branch"] == branch) & (df["day"] == tomorrow_name)]
 
-            # 🔢 Apply scaling
-            today_wapi = {item: int(value * scaling_wapi) for item, value in base_today.items()}
-            tomorrow_wapi = {item: int(value * scaling_wapi) for item, value in base_tomorrow.items()}
-            today_meteo = {item: int(value * scaling_meteo) for item, value in base_today.items()}
-            tomorrow_meteo = {item: int(value * scaling_meteo) for item, value in base_tomorrow.items()}
+                base_today = {col: int(today_df[col].mean()) if not today_df.empty else 0 for col in product_columns}
+                base_tomorrow = {col: int(tomorrow_df[col].mean()) if not tomorrow_df.empty else 0 for col in product_columns}
 
-            # 🧠 Print suggestions
-            output.insert(tk.END, f"\n🤖 Production Suggestions (WeatherAPI):\n")
-            output.insert(tk.END, f"  Today:\n")
-            for item, value in today_wapi.items():
-                output.insert(tk.END, f"    {item}: {value}\n")
-            output.insert(tk.END, f"  Tomorrow:\n")
-            for item, value in tomorrow_wapi.items():
-                output.insert(tk.END, f"    {item}: {value}\n")
+                # 🕒 Hourly Weather Printout
+                output.insert(tk.END, f"\n🕒 Hourly Weather ({source_name}):\n")
+                seen_hours = set()
+                for hour, temp, _, desc in hourly_report:
+                    if hour not in seen_hours:
+                        output.insert(tk.END, f"  {hour} → {desc}, {temp}°C\n")
+                        seen_hours.add(hour)
 
-            output.insert(tk.END, f"\n🤖 Production Suggestions (Open-Meteo):\n")
-            output.insert(tk.END, f"  Today:\n")
-            for item, value in today_meteo.items():
-                output.insert(tk.END, f"    {item}: {value}\n")
-            output.insert(tk.END, f"  Tomorrow:\n")
-            for item, value in tomorrow_meteo.items():
-                output.insert(tk.END, f"    {item}: {value}\n")
+                # 🔢 Scaling
+                scaling_factor = get_weather_scaling_factor(hourly_report)
+                output.insert(tk.END, f"\n📊 Scaling factor from {source_name}: {scaling_factor:.2f}\n")
 
-            output.insert(tk.END, "\n" + "-"*60 + "\n\n")
+                today_scaled = {item: int(value * scaling_factor) for item, value in base_today.items()}
+                tomorrow_scaled = {item: int(value * scaling_factor) for item, value in base_tomorrow.items()}
 
-        output.insert(tk.END, "✅ Sales analysis complete.\n")
+                output.insert(tk.END, f"\n🤖 Production Suggestions ({source_name}):\n")
+                output.insert(tk.END, f"  Today:\n")
+                for item, value in today_scaled.items():
+                    output.insert(tk.END, f"    {item}: {value}\n")
+                output.insert(tk.END, f"  Tomorrow:\n")
+                for item, value in tomorrow_scaled.items():
+                    output.insert(tk.END, f"    {item}: {value}\n")
+
+                output.insert(tk.END, "\n" + "-"*40 + "\n")
+
+        output.insert(tk.END, "\n✅ Sales analysis complete.\n")
 
     except Exception as e:
         output.insert(tk.END, f"❌ Error: {e}\n")
-
 
 
 
